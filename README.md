@@ -187,6 +187,12 @@ install.sh            installs the user-side pieces
 
 ## Changelog
 
+### v1.3.23 — Stop the repair loop (2026-09-29)
+
+- The user service declared `Requires=wireplumber.service`, and the script restarts WirePlumber as its last resort. systemd propagates the restart of a `Requires=` dependency back to the unit, so one failed repair restarted the script, which failed again, which restarted WirePlumber again. On 2026-09-26 that ran 827 times: 827 adapter power cycles, hundreds of `bluetoothd` crashes and a night of radio traffic to the aids. The dependency is now `Wants=`, which keeps the ordering without the propagation.
+- `StartLimitIntervalSec=300` and `StartLimitBurst=3` as a second line of defence, whatever re-triggers the unit.
+- The loop became likely in v1.3.21, when the last resort was made reachable from the stream-probe path as well.
+
 ### v1.3.22 — One-keystroke repair (2026-09-19)
 
 - New `scripts/fix-hearing-aids`: runs the repair, reports through desktop notifications, and takes a lock so two presses cannot power-cycle the adapter against each other. Meant to be bound to a keyboard shortcut, since the upstream bugs make the repair a frequent gesture.

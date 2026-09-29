@@ -4,7 +4,15 @@ Description=Connect LE Audio hearing aids at session start
 # aids connect, otherwise there is no BAP profile to negotiate; the script
 # waits for that registration itself.
 After=wireplumber.service graphical-session.target
-Requires=wireplumber.service
+# Wants, never Requires: the script restarts WirePlumber as a last resort, and
+# systemd propagates the restart of a Requires= dependency back to this unit.
+# That turned one failed repair into an endless loop, 827 adapter resets in a
+# day on 2026-09-26. Wants= keeps the ordering without the propagation.
+Wants=wireplumber.service
+
+# Even so, refuse to run in a tight loop whatever re-triggers the unit.
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 Type=oneshot
