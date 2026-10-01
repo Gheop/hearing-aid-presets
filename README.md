@@ -98,7 +98,7 @@ Pair both aids once with the GNOME Bluetooth panel or `bluetoothctl` (put them i
 
 Pick "Bluetooth – Vivia" (or your alias) as the output in the GNOME sound menu. PipeWire shows one stereo sink; the right aid is grouped into it through the LE Audio coordinated set.
 
-The ear icon in the top bar opens the menu: battery level of each ear, one volume slider per ear, then the program list where the checked entry is the active program. The volume sliders drive the aids' own volume (what the buttons on the aids and the phone app change), independently for each ear; they follow changes made elsewhere. The header shows the manufacturer and model read from the Device Information Service ("ReSound Vivia 960"), or the device alias when the aid does not provide them. Menu strings are in English with a French translation; add a `po/<lang>.po` for another language and run `msgfmt` as in `install.sh`.
+The ear icon in the top bar opens the menu: battery level of each ear, one volume slider per ear, the program list where the checked entry is the active program, and a **Repair the sound** entry. The menu says **No audio path to the aids** above it when BlueZ exports no LE Audio transport for them, which is what the silent-but-connected failure looks like from the outside; the ASHA transport the aids keep exporting does not count. The volume sliders drive the aids' own volume (what the buttons on the aids and the phone app change), independently for each ear; they follow changes made elsewhere. The header shows the manufacturer and model read from the Device Information Service ("ReSound Vivia 960"), or the device alias when the aid does not provide them. Menu strings are in English with a French translation; add a `po/<lang>.po` for another language and run `msgfmt` as in `install.sh`.
 
 Battery levels come straight from each aid's Battery Level characteristic; bluetoothd itself does not publish `org.bluez.Battery1` for these aids (it logs `More than one BATT service exists for this device` and gives up), so the GNOME Bluetooth panel shows nothing.
 
@@ -186,6 +186,11 @@ install.sh            installs the user-side pieces
 ```
 
 ## Changelog
+
+### v1.4.0 — Repair from the menu, and say when the sound is gone (2026-10-01)
+
+- The menu has a **Repair the sound** entry that runs `fix-hearing-aids`, so the repair no longer depends on remembering a keyboard shortcut.
+- Above it, **No audio path to the aids** appears when BlueZ exports no `pac_sink` transport for the driven aid. That is exactly the state where the aids stay connected, the menu looks healthy, and nothing plays. The detection matches on the transport's UUID rather than its object path, because the aids keep an ASHA transport that would otherwise make the broken state look fine.
 
 ### v1.3.23 — Stop the repair loop (2026-09-29)
 

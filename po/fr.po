@@ -33,3 +33,12 @@ msgstr "Droite"
 
 msgid "Cannot set the volume. Is bluetoothd running with --noplugin=vcp?"
 msgstr "Impossible de régler le volume. bluetoothd tourne-t-il avec --noplugin=vcp ?"
+
+msgid "No audio path to the aids"
+msgstr "Aucun chemin audio vers les aides"
+
+msgid "Repair the sound"
+msgstr "Réparer le son"
+
+msgid "Cannot start the repair script."
+msgstr "Impossible de lancer le script de réparation."

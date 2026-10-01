@@ -19,6 +19,11 @@ const IFACE_DEVICE = 'org.bluez.Device1';
 const IFACE_SERVICE = 'org.bluez.GattService1';
 const IFACE_CHAR = 'org.bluez.GattCharacteristic1';
 const IFACE_ENDPOINT = 'org.bluez.MediaEndpoint1';
+const IFACE_TRANSPORT = 'org.bluez.MediaTransport1';
+// A transport's UUID says which profile carries it. The aids also export an
+// ASHA transport that stays there when LE Audio is gone, so matching on the
+// object path alone would call the broken state healthy.
+const UUID_PAC_SINK = '00002bcb-0000-1000-8000-00805f9b34fb';
 
 const UUID_HAS = '00001854-0000-1000-8000-00805f9b34fb';
 const UUID_FEATURES = '00002bda-0000-1000-8000-00805f9b34fb';
@@ -148,6 +153,18 @@ class HearingAidIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(this._section);
         this._section.addMenuItem(new PopupMenu.PopupMenuItem(_('Reading programs…'), { reactive: false }));
 
+        // The aids stay connected and answer GATT while the audio path is
+        // gone, so the menu looks healthy when there is no sound at all.
+        // Say it here, next to the repair, rather than leaving it to guesswork.
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._noAudio = new PopupMenu.PopupMenuItem(_('No audio path to the aids'), { reactive: false });
+        this._noAudio.label.add_style_class_name('popup-subtitle-menu-item');
+        this._noAudio.visible = false;
+        this.menu.addMenuItem(this._noAudio);
+        const repair = new PopupMenu.PopupMenuItem(_('Repair the sound'));
+        repair.connect('activate', () => this._repair());
+        this.menu.addMenuItem(repair);
+
         // An aid once answered Read Presets with a single entry flagged as
         // last, and nothing re-read the list for an hour. One write and a
         // few indications per menu opening is cheap insurance.
@@ -234,6 +251,24 @@ class HearingAidIndicator extends PanelMenu.Button {
         }
         this._volumeSection.actor.visible = volumes.length > 0;
         this._volumeSeparator.visible = volumes.length > 0;
+    }
+
+    // true when BlueZ exports no audio transport for the aids: they are
+    // connected, the menu is full, and nothing can play.
+    setAudioPath(hasTransport) {
+        this._noAudio.visible = !hasTransport;
+    }
+
+    _repair() {
+        const home = GLib.get_home_dir();
+        const local = GLib.build_filenamev([home, '.local', 'bin', 'fix-hearing-aids']);
+        const argv = [GLib.file_test(local, GLib.FileTest.IS_EXECUTABLE) ? local : 'fix-hearing-aids'];
+        try {
+            new Gio.Subprocess({ argv, flags: Gio.SubprocessFlags.NONE }).init(null);
+        } catch (e) {
+            console.warn(`hearing-aid-presets: cannot run fix-hearing-aids (${e.message})`);
+            Main.notify(_('Hearing aids'), _('Cannot start the repair script.'));
+        }
     }
 
     _dropSlider(key, entry) {
@@ -709,6 +744,7 @@ export default class HearingAidPresetsExtension extends Extension {
         const services = new Map();   // service path -> uuid (HAS, DIS or Battery)
         const chars = new Map();      // device path -> { controlPoint, activeIndex, features, manufacturer, model, battery }
         const locations = new Map();  // device path -> BAP sink locations bitmask
+        const transports = new Set();  // device paths BlueZ exports a transport for
         const objects = this._manager.get_objects();
         for (const obj of objects) {
             const service = obj.get_interface(IFACE_SERVICE);
@@ -716,6 +752,13 @@ export default class HearingAidPresetsExtension extends Extension {
                 const uuid = propString(service, 'UUID');
                 if ([UUID_HAS, UUID_DIS, UUID_BATTERY_SERVICE, UUID_VCS].includes(uuid))
                     services.set(obj.get_object_path(), uuid);
+            }
+            const transport = obj.get_interface(IFACE_TRANSPORT);
+            if (transport && (propString(transport, 'UUID') || '').toLowerCase() === UUID_PAC_SINK) {
+                // .../dev_XX_.../pac_sink0/fd3 -> .../dev_XX_...
+                const m = /^(.*\/dev_[0-9A-F_]+)\//.exec(obj.get_object_path());
+                if (m)
+                    transports.add(m[1]);
             }
             const endpoint = obj.get_interface(IFACE_ENDPOINT);
             if (endpoint) {
@@ -774,16 +817,17 @@ export default class HearingAidPresetsExtension extends Extension {
             if (entry.controlPoint && entry.activeIndex && entry.features)
                 usable.push({ path, dev, chars: entry });
         }
-        return { usable, batteries, volumes };
+        return { usable, batteries, volumes, transports };
     }
 
     _rescan() {
         if (!this._manager)
             return;
-        const { usable, batteries, volumes } = this._findDevices();
+        const { usable, batteries, volumes, transports } = this._findDevices();
         const pick = usable.length > 0 ? this._pickDevice(usable) : null;
         if (this._device) {
             if (pick && pick.path === this._device.path) {
+                this._indicator.setAudioPath(transports.has(this._device.path));
                 this._device.setBatteries(batteries).catch(e =>
                     console.warn(`hearing-aid-presets: battery (${e.message})`));
                 this._device.setVolumeChars(volumes).catch(e =>
@@ -798,6 +842,7 @@ export default class HearingAidPresetsExtension extends Extension {
         this._device = new HearingDevice(this, path, dev, chars);
         this._indicator = new Indicator(this, this._device);
         Main.panel.addToStatusArea(this.uuid, this._indicator);
+        this._indicator.setAudioPath(transports.has(path));
         console.log(`hearing-aid-presets: indicator created for ${path}, ${batteries.length} battery level(s)`);
         this._device.start().catch(e =>
             console.error(`hearing-aid-presets: start (${e.message})`));
