@@ -3,7 +3,8 @@
   "name": "Hearing Aid Presets",
   "description": "Indicator for LE Audio hearing aids: programs (Hearing Access Service), per-ear volume, battery levels.",
   "shell-version": [
-    "50"
+    "50",
+    "51"
   ],
   "url": "https://github.com/gheop/hearing-aid-presets",
   "version": 18,
