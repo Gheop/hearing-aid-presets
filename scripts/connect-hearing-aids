@@ -140,8 +140,9 @@ bap_endpoints_ready() {
         grep -qi 00002bc9
 }
 
-# True when at least one aid is connected and every connected one sits on the
-# bap-sink profile. Without the count, an empty loop used to report success
+# True when at least one aid is connected and every connected one sits on a BAP
+# profile that plays sound: bap-sink, or bap-duplex when the microphones are in
+# use too. Without the count, an empty loop used to report success
 # with both aids in the charger, and the script then reset the adapter twice
 # for nothing.
 # shellcheck disable=SC2317,SC2329  # reached through wait_for or a trap
@@ -149,7 +150,7 @@ bap_ok() {
     local mac n=0
     for mac in "$RIGHT" "$LEFT"; do
         is_connected "$mac" || continue
-        [ "$(active_profile "$mac")" = "bap-sink" ] || return 1
+        [[ "$(active_profile "$mac")" == bap-@(sink|duplex) ]] || return 1
         n=$((n + 1))
     done
     [ "$n" -gt 0 ]
