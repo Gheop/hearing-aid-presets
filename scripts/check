@@ -1,5 +1,6 @@
 #!/bin/bash
-# Static checks, run by CI and by hand: JS syntax, shell lint, translations.
+# Static checks, run by CI and by hand: JS and Python syntax, shell lint,
+# translations.
 set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$HERE"
@@ -10,6 +11,10 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cp extension/extension.js "$tmp/extension.mjs"
 node --check "$tmp/extension.mjs" || status=1
+
+echo "== python syntax"
+python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1])' \
+    tray/hearing-aids-tray || status=1
 
 echo "== shellcheck"
 shellcheck -x install.sh scripts/connect-hearing-aids scripts/check scripts/capture-iso-busy scripts/fix-hearing-aids || status=1

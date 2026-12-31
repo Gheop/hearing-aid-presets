@@ -1,0 +1,714 @@
+#!/usr/bin/python3
+"""Hearing aids tray: LE Audio hearing aid controls outside GNOME.
+
+Shows a StatusNotifierItem (Waybar, swaybar...) and a small popup with battery,
+volume and programs. Talks to the aids through the GATT objects BlueZ exports
+on D-Bus.
+
+The protocol handling is a port of extension/extension.js: a fix there probably
+applies here too.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import signal
+import sys
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+try:
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import GtkLayerShell
+except (ValueError, ImportError):
+    GtkLayerShell = None
+
+APP_ID = "hearing-aids-tray"
+BLUEZ = "org.bluez"
+DEVICE = "org.bluez.Device1"
+SERVICE = "org.bluez.GattService1"
+CHAR = "org.bluez.GattCharacteristic1"
+ENDPOINT = "org.bluez.MediaEndpoint1"
+TRANSPORT = "org.bluez.MediaTransport1"
+PROPS = "org.freedesktop.DBus.Properties"
+OBJMGR = "org.freedesktop.DBus.ObjectManager"
+
+
+def uuid(short):
+    return f"0000{short}-0000-1000-8000-00805f9b34fb"
+
+
+HAS = uuid("1854")
+PAC_SINK = uuid("2bcb")  # as BlueZ labels LE Audio transports towards the aids
+ROLES = {  # (service, characteristic) -> role
+    (HAS, uuid("2bda")): "features",
+    (HAS, uuid("2bdb")): "control",
+    (HAS, uuid("2bdc")): "active",
+    (uuid("180a"), uuid("2a24")): "model",
+    (uuid("180f"), uuid("2a19")): "battery",
+    (uuid("1844"), uuid("2b7d")): "volume",
+    (uuid("1844"), uuid("2b7e")): "volume_control",
+}
+NOTIFY = ("control", "active", "battery", "volume")
+
+OP_READ_PRESETS, OP_PRESET, OP_CHANGED = 0x01, 0x02, 0x03
+OP_SET_ACTIVE, OP_SET_ACTIVE_SYNC = 0x05, 0x08
+FEATURE_SYNC = 0x04
+VCS_SET_VOLUME = 0x04
+
+
+def log(*args):
+    print(f"{APP_ID}:", *args, file=sys.stderr, flush=True)
+
+
+class Aid:
+    """One connected hearing aid."""
+
+    def __init__(self, manager, path):
+        self.manager = manager
+        self.path = path
+        self.chars = {}  # role -> characteristic path
+        self.started = set()
+        self.side = None  # "Left", "Right" or None
+        self.alias = path
+        self.model = None
+        self.battery = None
+        self.volume = None
+        self.counter = 0
+        self.features = 0
+        self.active = None
+        self.presets = {}  # index -> (name, available)
+        self.audio = False
+        self._incoming = None
+        self._read_timer = 0
+        self._writing = False
+        self._next_volume = None
+
+    @property
+    def label(self):
+        return self.side or self.alias
+
+    @property
+    def has_programs(self):
+        return all(r in self.chars for r in ("features", "control", "active"))
+
+    def start(self):
+        """Subscribe to and read every characteristic not handled yet."""
+        for role, path in self.chars.items():
+            if path in self.started:
+                continue
+            self.started.add(path)
+            if role in NOTIFY:
+                self._call(path, "StartNotify", None, lambda r, p=path, o=role: self._started(o))
+            if role not in ("control", "volume_control"):
+                self.read(role)
+
+    def _started(self, role):
+        if role == "control":
+            self.read_presets()
+
+    def _call(self, path, method, args, done):
+        def finished(conn, res):
+            try:
+                done(conn.call_finish(res))
+            except GLib.Error as e:
+                log(f"{self.label}: {method}: {e.message}")
+                done(None)
+
+        self.manager.bus.call(BLUEZ, path, CHAR, method, args, None,
+                              Gio.DBusCallFlags.NONE, 15000, None, finished)
+
+    def read(self, role, then=None):
+        def done(reply):
+            if reply is not None:
+                self.on_value(role, bytes(reply.unpack()[0]))
+            if then:
+                then(reply is not None)
+
+        self._call(self.chars[role], "ReadValue", GLib.Variant("(a{sv})", ({},)), done)
+
+    def write(self, role, data, done):
+        self._call(self.chars[role], "WriteValue",
+                   GLib.Variant("(aya{sv})", (bytes(data), {})),
+                   lambda reply: done(reply is not None))
+
+    def on_value(self, role, data):
+        if not data:
+            return
+        if role == "control":
+            self._on_control(data)
+            return
+        if role == "battery":
+            self.battery = data[0]
+        elif role == "volume" and len(data) >= 3:
+            self.volume, self.counter = data[0], data[2]
+        elif role == "features":
+            self.features = data[0]
+        elif role == "active":
+            self.active = data[0]
+        elif role == "model":
+            text = data.decode("utf-8", "replace").strip("\0 ")
+            # Vivia report an internal code such as "VI960S-DRWC"
+            m = re.match(r"VI(\d{3})", text)
+            self.model = f"ReSound Vivia {m[1]}" if m else text
+        self.manager.changed()
+
+    # --- programs -------------------------------------------------------
+
+    def read_presets(self):
+        if self._incoming is not None or "control" not in self.chars:
+            return
+        self._incoming = {}
+        # One notification per program. If the last one is lost, use what came.
+        self._read_timer = GLib.timeout_add(5000, self._read_timed_out)
+        self.write("control", (OP_READ_PRESETS, 0x01, 0xFF),
+                   lambda ok: None if ok else self._finish_presets())
+
+    def _read_timed_out(self):
+        self._read_timer = 0
+        self._finish_presets()
+        return GLib.SOURCE_REMOVE
+
+    def _finish_presets(self):
+        if self._read_timer:
+            GLib.source_remove(self._read_timer)
+            self._read_timer = 0
+        if self._incoming is None:
+            return
+        # Reads sometimes come back empty: keep the last good list.
+        if self._incoming:
+            self.presets = self._incoming
+        self._incoming = None
+        self.manager.changed()
+
+    def _on_control(self, data):
+        if data[0] == OP_PRESET and len(data) >= 4:
+            if self._incoming is None:
+                return
+            name = data[4:].decode("utf-8", "replace")
+            self._incoming[data[2]] = (name, bool(data[3] & 0x02))
+            if data[1]:
+                self._finish_presets()
+        elif data[0] == OP_CHANGED and len(data) >= 3 and data[2]:
+            self.read_presets()
+
+    def set_active(self, index):
+        # Synchronised change first: the Vivia refuse the plain one.
+        ops = [OP_SET_ACTIVE_SYNC, OP_SET_ACTIVE]
+        if not self.features & FEATURE_SYNC:
+            ops.reverse()
+
+        def second(ok):
+            if not ok:
+                self.manager.error("The hearing aids refused the program change.")
+            self.read("active")
+
+        def first(ok):
+            if ok:
+                self.read("active")
+            else:
+                self.write("control", (ops[1], index), second)
+
+        self.write("control", (ops[0], index), first)
+
+    # --- volume ---------------------------------------------------------
+
+    def set_volume(self, value):
+        """Write one value at a time; while busy only the latest is kept."""
+        if self._writing:
+            self._next_volume = value
+            return
+        self._writing = True
+
+        def finished(ok):
+            self._writing = False
+            if not ok:
+                self.manager.error("Cannot set the volume. Is bluetoothd running with --noplugin=vcp?")
+            if self._next_volume is not None:
+                value, self._next_volume = self._next_volume, None
+                self.set_volume(value)
+            else:
+                self.read("volume")
+
+        def attempt(then):
+            self.write("volume_control", (VCS_SET_VOLUME, self.counter, value), then)
+
+        def first(ok):
+            if ok:
+                # The counter moves with each change; do not wait for the
+                # notification before the next write.
+                self.read("volume", lambda _ok: finished(True))
+            else:  # stale change counter: refresh it and retry once
+                self.read("volume", lambda ok2: attempt(finished) if ok2 else finished(False))
+
+        attempt(first)
+
+    def stop(self):
+        if self._read_timer:
+            GLib.source_remove(self._read_timer)
+            self._read_timer = 0
+
+
+class Manager:
+    """Mirrors BlueZ's objects and keeps the list of connected aids."""
+
+    def __init__(self, on_change, on_error):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.objects = {}  # path -> {interface -> {property -> value}}
+        self.aids = {}
+        self.known = False  # at least one paired hearing aid
+        self.error = on_error
+        self._on_change = on_change
+        self._rescan_id = 0
+        self._change_id = 0
+        flags = Gio.DBusSignalFlags.NONE
+        self.bus.signal_subscribe(BLUEZ, OBJMGR, None, None, None, flags, self._on_objects)
+        self.bus.signal_subscribe(BLUEZ, PROPS, "PropertiesChanged", None, None, flags, self._on_props)
+        Gio.bus_watch_name_on_connection(self.bus, BLUEZ, Gio.BusNameWatcherFlags.NONE,
+                                         lambda *a: self._load(), lambda *a: self._gone())
+
+    def _load(self):
+        def done(conn, res):
+            try:
+                self.objects = conn.call_finish(res).unpack()[0]
+            except GLib.Error as e:
+                log(f"cannot read BlueZ objects: {e.message}")
+                return
+            self.rescan()
+
+        self.bus.call(BLUEZ, "/", OBJMGR, "GetManagedObjects", None, None,
+                      Gio.DBusCallFlags.NONE, -1, None, done)
+
+    def _gone(self):
+        self.objects = {}
+        self.rescan()
+
+    def _on_objects(self, _c, _s, _p, _i, name, params):
+        path, ifaces = params.unpack()
+        if name == "InterfacesAdded":
+            self.objects.setdefault(path, {}).update(ifaces)
+        elif name == "InterfacesRemoved" and path in self.objects:
+            for iface in ifaces:
+                self.objects[path].pop(iface, None)
+            if not self.objects[path]:
+                del self.objects[path]
+        self._schedule()
+
+    def _on_props(self, _c, _s, path, _i, _n, params):
+        iface, changed, invalidated = params.unpack()
+        props = self.objects.setdefault(path, {}).setdefault(iface, {})
+        props.update(changed)
+        for name in invalidated:
+            props.pop(name, None)
+        if iface == CHAR and "Value" in changed:
+            for aid in self.aids.values():
+                for role, char in aid.chars.items():
+                    if char == path and role in NOTIFY:
+                        aid.on_value(role, bytes(changed["Value"]))
+                        return
+        elif iface == DEVICE and {"Connected", "ServicesResolved", "Alias", "UUIDs"} & set(changed):
+            self._schedule()
+
+    def _schedule(self):
+        """BlueZ adds objects one by one: wait for the burst to settle."""
+        if self._rescan_id:
+            GLib.source_remove(self._rescan_id)
+        self._rescan_id = GLib.timeout_add(400, self._rescan_timer)
+
+    def _rescan_timer(self):
+        self._rescan_id = 0
+        self.rescan()
+        return GLib.SOURCE_REMOVE
+
+    def rescan(self):
+        services, found, sides, audio = {}, {}, {}, set()
+        self.known = False
+        for path, ifaces in self.objects.items():
+            if SERVICE in ifaces:
+                services[path] = ifaces[SERVICE]
+            if DEVICE in ifaces:
+                dev = ifaces[DEVICE]
+                if HAS in dev.get("UUIDs", ()):
+                    self.known = True
+                    if dev.get("Connected") and dev.get("ServicesResolved"):
+                        found[path] = {}
+            if ENDPOINT in ifaces:
+                ep = ifaces[ENDPOINT]
+                side = {1: "Left", 2: "Right"}.get(ep.get("Locations", 0) & 3)
+                if side and ep.get("Device"):
+                    sides.setdefault(ep["Device"], side)
+            if ifaces.get(TRANSPORT, {}).get("UUID", "").lower() == PAC_SINK:
+                audio.add(ifaces[TRANSPORT].get("Device"))
+        for path in sorted(self.objects):
+            char = self.objects[path].get(CHAR)
+            service = services.get(char.get("Service")) if char else None
+            if service and service.get("Device") in found:
+                role = ROLES.get((service.get("UUID"), char.get("UUID")))
+                if role:  # some aids have two battery services: keep the first
+                    found[service["Device"]].setdefault(role, path)
+
+        for path in list(self.aids):
+            if path not in found:
+                self.aids.pop(path).stop()
+        for path, chars in found.items():
+            aid = self.aids.setdefault(path, Aid(self, path))
+            aid.chars = chars
+            # Characteristics removed then exported again must be redone.
+            aid.started &= set(chars.values())
+            aid.side = sides.get(path, aid.side)
+            aid.alias = self.objects[path][DEVICE].get("Alias", path)
+            aid.audio = path in audio
+            aid.start()
+        self.changed()
+
+    def changed(self):
+        """Tell the UI, once per main loop turn."""
+        if not self._change_id:
+            self._change_id = GLib.idle_add(self._emit)
+
+    def _emit(self):
+        self._change_id = 0
+        self._on_change()
+        return GLib.SOURCE_REMOVE
+
+    @property
+    def sorted_aids(self):
+        order = {"Left": 0, "Right": 1}
+        return sorted(self.aids.values(), key=lambda a: (order.get(a.side, 2), a.path))
+
+    @property
+    def program_aid(self):
+        """Programs are synchronised, so one ear is enough: the first with a list."""
+        able = [a for a in self.sorted_aids if a.has_programs]
+        return next((a for a in able if a.presets), able[0] if able else None)
+
+
+ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+<g fill="none" stroke="{color}" stroke-opacity="{opacity}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+<path d="M3.2 6.4a4.6 4.6 0 0 1 9.2 0c0 2.6-2.5 3.1-2.9 5.2-.3 1.6-1.200 2.700-2.600 2.700a2.500 2.500 0 0 1-2.400-1.900"/>
+<path d="M5.900 6.600a1.900 1.900 0 0 1 3.800 0c0 1.300-1.500 1.400-1.500 2.800"/></g>{badge}</svg>"""
+BADGE = '<circle cx="13" cy="13" r="2.6" fill="#f5a524"/>'
+
+SNI_XML = """<node><interface name="org.kde.StatusNotifierItem">
+<property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/>
+<property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
+<property name="WindowId" type="i" access="read"/><property name="IconName" type="s" access="read"/>
+<property name="IconThemePath" type="s" access="read"/><property name="ItemIsMenu" type="b" access="read"/>
+<property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+<method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+<method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+<method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+<method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
+<signal name="NewIcon"/><signal name="NewToolTip"/><signal name="NewTitle"/>
+<signal name="NewStatus"><arg type="s"/></signal>
+</interface></node>"""
+
+
+class Tray:
+    """StatusNotifierItem. Without a menu, bars forward both clicks to us."""
+
+    WATCHER = "org.kde.StatusNotifierWatcher"
+
+    def __init__(self, on_click, color):
+        self.on_click = on_click
+        self.icon = "hearing-aids-tray-off"
+        self.tooltip = ""
+        self.icons = os.path.join(GLib.get_user_runtime_dir(), APP_ID)
+        os.makedirs(self.icons, exist_ok=True)
+        for name, opacity, badge in (("on", 1, ""), ("off", 0.4, ""), ("warn", 1, BADGE)):
+            with open(os.path.join(self.icons, f"{APP_ID}-{name}.svg"), "w") as f:
+                f.write(ICON.format(color=color, opacity=opacity, badge=badge))
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        iface = Gio.DBusNodeInfo.new_for_xml(SNI_XML).interfaces[0]
+        self.bus.register_object("/StatusNotifierItem", iface, self._method, self._get, None)
+        self.name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+        Gio.bus_own_name_on_connection(self.bus, self.name, Gio.BusNameOwnerFlags.NONE, None, None)
+        # Registers again whenever the bar is restarted.
+        Gio.bus_watch_name_on_connection(self.bus, self.WATCHER, Gio.BusNameWatcherFlags.NONE,
+                                         lambda *a: self._register(), None)
+
+    def _register(self):
+        self.bus.call(self.WATCHER, "/StatusNotifierWatcher", self.WATCHER,
+                      "RegisterStatusNotifierItem", GLib.Variant("(s)", (self.name,)),
+                      None, Gio.DBusCallFlags.NONE, -1, None, None)
+
+    def _method(self, _c, _s, _p, _i, method, _params, invocation):
+        invocation.return_value(None)
+        if method in ("Activate", "ContextMenu"):
+            self.on_click()
+
+    def _get(self, _c, _s, _p, _i, prop):
+        return {
+            "Category": GLib.Variant("s", "Hardware"),
+            "Id": GLib.Variant("s", APP_ID),
+            "Title": GLib.Variant("s", "Hearing aids"),
+            "Status": GLib.Variant("s", "Active"),
+            "WindowId": GLib.Variant("i", 0),
+            "IconName": GLib.Variant("s", self.icon),
+            "IconThemePath": GLib.Variant("s", self.icons),
+            "ItemIsMenu": GLib.Variant("b", False),
+            "ToolTip": GLib.Variant("(sa(iiay)ss)", ("", [], "Hearing aids", self.tooltip)),
+        }[prop]
+
+    def update(self, state, tooltip):
+        icon = f"{APP_ID}-{state}"
+        for attr, value, sig in (("icon", icon, "NewIcon"), ("tooltip", tooltip, "NewToolTip")):
+            if getattr(self, attr) != value:
+                setattr(self, attr, value)
+                self.bus.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", sig, None)
+
+
+CSS = b"""
+window.hat { background: @theme_bg_color; border: 1px solid alpha(@theme_fg_color, .25); }
+.hat-title { font-weight: bold; }
+.hat-warn { color: #d98200; }
+"""
+
+
+class Popup:
+    def __init__(self, manager, position):
+        self.manager = manager
+        self.sliders = {}  # aid path -> (scale, handler id)
+        self.touched = {}  # aid path -> time of the last user move
+        self.timers = {}
+        self.programs = None
+        self.process = None
+
+        self.win = Gtk.Window(title="Hearing aids")
+        self.win.set_resizable(False)
+        self.win.set_default_size(300, -1)
+        self.win.get_style_context().add_class("hat")
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        if GtkLayerShell and GtkLayerShell.is_supported():
+            GtkLayerShell.init_for_window(self.win)
+            GtkLayerShell.set_namespace(self.win, APP_ID)
+            GtkLayerShell.set_layer(self.win, GtkLayerShell.Layer.TOP)
+            for edge in position.split("-"):
+                edge = getattr(GtkLayerShell.Edge, edge.upper())
+                GtkLayerShell.set_anchor(self.win, edge, True)
+                GtkLayerShell.set_margin(self.win, edge, 6)
+            GtkLayerShell.set_keyboard_mode(self.win, GtkLayerShell.KeyboardMode.ON_DEMAND)
+        else:
+            self.win.set_type_hint(Gdk.WindowTypeHint.DIALOG)  # floats in Sway
+        self.win.connect("delete-event", lambda *a: self.hide() or True)
+        self.win.connect("key-press-event", self._on_key)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        self.win.add(box)
+        self.title = Gtk.Label(xalign=0)
+        self.title.get_style_context().add_class("hat-title")
+        self.battery = Gtk.Label(xalign=0)
+        self.volume_box = Gtk.Grid(column_spacing=10, row_spacing=2)
+        self.program_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.message = Gtk.Label(xalign=0, wrap=True, max_width_chars=36)
+        self.message.get_style_context().add_class("hat-warn")
+        self.button = Gtk.Button()
+        self.button.connect("clicked", self._on_repair)
+        for w in (self.title, self.battery, self.volume_box, self.program_box, self.message, self.button):
+            box.pack_start(w, False, False, 0)
+        box.show_all()
+        self.error_text = ""
+
+    def _on_key(self, _w, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.hide()
+            return True
+        return False
+
+    def hide(self):
+        self.win.hide()
+
+    def toggle(self):
+        if self.win.get_visible():
+            self.hide()
+            return
+        self.error_text = ""
+        for aid in self.manager.aids.values():
+            aid.read_presets()
+        self.refresh()
+        self.win.present()
+
+    def show_error(self, text):
+        log(text)
+        self.error_text = text
+        self.refresh()
+
+    def refresh(self):
+        aids = self.manager.sorted_aids
+        self._refresh_header(aids)
+        self._refresh_volume([a for a in aids if {"volume", "volume_control"} <= a.chars.keys()])
+        self._refresh_programs()
+        silent = [a.label for a in aids if not a.audio]
+        if self.process:
+            text = "Working… this can take up to two minutes."
+        elif self.error_text:
+            text = self.error_text
+        elif not aids:
+            text = ("Turn off Bluetooth on the phone if the aids are connected to it."
+                    if self.manager.known else "No paired LE Audio hearing aids found.")
+        elif silent:
+            text = "No LE Audio stream: " + ", ".join(silent)
+        else:
+            text = ""
+        self.message.set_text(text)
+        self.message.set_visible(bool(text))
+        self.button.set_label("Repair the sound" if aids else "Connect")
+        self.button.set_sensitive(self.process is None)
+
+    def _refresh_header(self, aids):
+        model = next((a.model for a in aids if a.model), None)
+        self.title.set_text(model or ("Hearing aids" if aids else "Hearing aids not connected"))
+        levels = [f"{a.label} {a.battery} %" for a in aids if a.battery is not None]
+        self.battery.set_text("Battery:  " + "    ".join(levels))
+        self.battery.set_visible(bool(levels))
+
+    def _refresh_volume(self, aids):
+        layout = [(a.path, a.label) for a in aids]
+        if layout != [(p, s[2]) for p, s in self.sliders.items()]:
+            for child in self.volume_box.get_children():
+                child.destroy()
+            self.sliders = {}
+            for row, aid in enumerate(aids):
+                scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+                scale.set_value_pos(Gtk.PositionType.RIGHT)
+                scale.set_digits(0)
+                scale.set_hexpand(True)
+                handler = scale.connect("value-changed", self._on_slider, aid.path)
+                self.volume_box.attach(Gtk.Label(label=aid.label, xalign=0), 0, row, 1, 1)
+                self.volume_box.attach(scale, 1, row, 1, 1)
+                self.sliders[aid.path] = (scale, handler, aid.label)
+            self.volume_box.show_all()
+        for aid in aids:
+            scale, handler, _label = self.sliders[aid.path]
+            # Do not fight the user's hand.
+            if aid.volume is not None and time.monotonic() - self.touched.get(aid.path, 0) > 1:
+                with scale.handler_block(handler):
+                    scale.set_value(round(aid.volume * 100 / 255))
+        self.volume_box.set_visible(bool(aids))
+
+    def _on_slider(self, scale, path):
+        self.touched[path] = time.monotonic()
+        if path not in self.timers:
+            self.timers[path] = GLib.timeout_add(120, self._send_volume, scale, path)
+
+    def _send_volume(self, scale, path):
+        del self.timers[path]
+        aid = self.manager.aids.get(path)
+        if aid:
+            aid.set_volume(round(scale.get_value() * 255 / 100))
+            GLib.timeout_add(1200, lambda: self.refresh() or GLib.SOURCE_REMOVE)
+        return GLib.SOURCE_REMOVE
+
+    def _refresh_programs(self):
+        aid = self.manager.program_aid
+        state = (aid.path, aid.active, sorted(aid.presets.items())) if aid else None
+        if state == self.programs:
+            return
+        self.programs = state
+        for child in self.program_box.get_children():
+            child.destroy()
+        if aid and aid.presets:
+            self.program_box.pack_start(Gtk.Separator(), False, False, 4)
+            # Hidden first member, so that nothing looks selected until known.
+            group = Gtk.RadioButton()
+            for index, (name, available) in sorted(aid.presets.items()):
+                radio = Gtk.RadioButton.new_with_label_from_widget(group, name)
+                radio.set_active(index == aid.active)
+                radio.set_sensitive(available)
+                radio.connect("toggled", self._on_program, aid, index)
+                self.program_box.pack_start(radio, False, False, 0)
+            self.program_box.pack_start(Gtk.Separator(), False, False, 4)
+        self.program_box.show_all()
+
+    def _on_program(self, radio, aid, index):
+        if radio.get_active():
+            self.programs = None  # redraw from what the aids answer
+            aid.set_active(index)
+
+    def _on_repair(self, _button):
+        script = os.path.expanduser("~/.local/bin/fix-hearing-aids")
+        if not os.access(script, os.X_OK):
+            script = shutil.which("fix-hearing-aids")
+        if not script:
+            self.show_error("fix-hearing-aids is not installed.")
+            return
+        try:
+            self.process = Gio.Subprocess.new([script], Gio.SubprocessFlags.NONE)
+        except GLib.Error as e:
+            self.show_error(e.message)
+            return
+        self.error_text = ""
+        self.process.wait_async(None, self._repair_done)
+        self.refresh()
+
+    def _repair_done(self, process, res):
+        process.wait_finish(res)
+        ok = process.get_if_exited() and process.get_exit_status() == 0
+        self.process = None
+        self.error_text = "" if ok else "That did not work. Run connect-hearing-aids in a terminal for details."
+        self.refresh()
+
+
+class App:
+    def __init__(self, args):
+        self.popup = None
+        self.manager = Manager(self.refresh, lambda text: self.popup.show_error(text))
+        self.popup = Popup(self.manager, args.position)
+        self.tray = Tray(self.popup.toggle, args.icon_color)
+
+    def refresh(self):
+        aids = self.manager.sorted_aids
+        if not aids:
+            state, tip = "off", "Not connected"
+        else:
+            state = "on" if all(a.audio for a in aids) else "warn"
+            lines = []
+            source = self.manager.program_aid
+            if source and source.active in source.presets:
+                lines.append(source.presets[source.active][0])
+            lines += [f"{a.label}: {a.battery} %" for a in aids if a.battery is not None]
+            if state == "warn":
+                lines.append("No LE Audio stream")
+            tip = "\n".join(lines)
+        self.tray.update(state, GLib.markup_escape_text(tip))
+        self.popup.refresh()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Hearing aid controls in the tray")
+    parser.add_argument("--position", default="top-right",
+                        choices=["top-right", "top-left", "bottom-right", "bottom-left"],
+                        help="screen corner of the popup (default: top-right)")
+    parser.add_argument("--icon-color", default="#ffffff", help="tray icon colour (default: #ffffff)")
+    args = parser.parse_args()
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", args.icon_color):
+        parser.error("--icon-color must look like #ffffff")
+    GLib.set_prgname(APP_ID)
+    if not Gtk.init_check()[0]:
+        sys.exit("No graphical session.")
+
+    # Only one instance.
+    session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    reply = session.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                              "RequestName", GLib.Variant("(su)", ("local.HearingAidsTray", 4)),
+                              None, Gio.DBusCallFlags.NONE, -1, None)
+    if reply.unpack()[0] != 1:
+        sys.exit("Already running.")
+
+    App(args)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, Gtk.main_quit)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
