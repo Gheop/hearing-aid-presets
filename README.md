@@ -132,7 +132,7 @@ For development, `gnome-shell --devkit --wayland` runs a second shell in a windo
 
 ## Troubleshooting
 
-**No sound, or a weak sound on one side, after logging in or restarting PipeWire.** `pactl list cards` shows the aids' cards on profile `off` or `asha-sink`, and the WirePlumber log says `ASHA failed to flush ... written:-11`. BlueZ does not renegotiate BAP for aids that were already connected when PipeWire registered its endpoints. Run `connect-hearing-aids`: when the BAP profile does not come up it power-cycles the adapter so both aids reconnect together, then checks that both cards are on `bap-sink` and that both transports really carry audio. (Earlier versions disconnected and reconnected the aids instead; with BlueZ 5.87 that regularly ends in the state below.)
+**No sound, or a weak sound on one side, after logging in or restarting PipeWire.** `pactl list cards` shows the aids' cards on profile `off` or `asha-sink`, and the WirePlumber log says `ASHA failed to flush ... written:-11`. BlueZ does not renegotiate BAP for aids that were already connected when PipeWire registered its endpoints. Run `connect-hearing-aids`: when the BAP profile does not come up it power-cycles the adapter so both aids reconnect together, then checks that both cards are on `bap-sink` (or `bap-duplex`, when the microphones are in use too) and that both transports really carry audio. (Earlier versions disconnected and reconnected the aids instead; with BlueZ 5.87 that regularly ends in the state below.)
 
 **Connected, BAP profile active, still no sound.** The bluetoothd journal shows `iso_connect_cb() connect to ...: Device or resource busy (16)`, repeated every 30 s while something plays. The HCI trace behind it ([bluez/bluez#2496](https://github.com/bluez/bluez/issues/2496)): the controller answers `Command Disallowed` to `LE Create CIS`, and keeps doing so even after bluetoothd removes and re-creates the CIG, reconnects the aids or is restarted. Only powering the adapter off and on clears it; the script does that on its first run after each boot, before connecting. `connect-hearing-aids` probes the stream with a few seconds of silence, checks that both transports go active and reads the journal, and does the power cycle by itself when needed. By hand: `bluetoothctl power off`, `bluetoothctl power on`, then reconnect the aids.
 
@@ -186,6 +186,10 @@ install.sh            installs the user-side pieces
 ```
 
 ## Changelog
+
+### v1.4.1 — Accept the duplex profile (2027-01-01)
+
+- `connect-hearing-aids` treats `bap-duplex` as a working BAP profile, not just `bap-sink`. With the aids' microphones in use the card sits on `bap-duplex`, and the script used to report "No BAP profile" and power-cycle the adapter for nothing. Reported and fixed by Martin Morlot.
 
 ### v1.4.0 — Repair from the menu, and say when the sound is gone (2026-10-01)
 
