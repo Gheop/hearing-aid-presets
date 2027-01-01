@@ -1,42 +1,71 @@
 #!/bin/bash
 # Installs the user-side pieces: GNOME extension, connect script, user service.
+# With --tray, installs the tray app instead of the extension and the service.
 # System-side pieces (bluetoothd configuration) are printed at the end, they
 # need root and a bluetoothd restart, see README.
 
 set -eu
+TRAY=0
+case "${1:-}" in
+    "") ;;
+    --tray) TRAY=1 ;;
+    *) echo "Usage: $0 [--tray]" >&2; exit 1 ;;
+esac
 HERE="$(cd "$(dirname "$0")" && pwd)"
 UUID="hearing-aid-presets@gheop.github"
 EXT_DIR="$HOME/.local/share/gnome-shell/extensions/$UUID"
 BIN_DIR="$HOME/.local/bin"
 UNIT_DIR="$HOME/.config/systemd/user"
 CONF_DIR="$HOME/.config/hearing-aids"
+TRAY_DIR="$HOME/.local/share/hearing-aids-tray"
 
-echo "Extension -> $EXT_DIR"
-mkdir -p "$EXT_DIR"
-cp -r "$HERE/extension/." "$EXT_DIR/"
-# Translations: compile every po/<lang>.po into the extension's locale tree.
-# The .mo files are not versioned, so msgfmt (gettext) is required.
-if ! command -v msgfmt > /dev/null; then
-    echo "msgfmt not found: install gettext (dnf install gettext / apt install gettext) and run again." >&2
-    exit 1
+# Translations: compile every po/<lang>.po into a locale tree. The .mo files are
+# not versioned, so msgfmt (gettext) is required.
+install_translations() {
+    local po lang
+    if ! command -v msgfmt > /dev/null; then
+        echo "msgfmt not found: install gettext (dnf install gettext / apt install gettext) and run again." >&2
+        exit 1
+    fi
+    for po in "$HERE"/po/*.po; do
+        [ -e "$po" ] || continue
+        lang="$(basename "$po" .po)"
+        mkdir -p "$1/$lang/LC_MESSAGES"
+        msgfmt --check -o "$1/$lang/LC_MESSAGES/hearing-aid-presets.mo" "$po"
+    done
+}
+
+if [ "$TRAY" = 0 ]; then
+    echo "Extension -> $EXT_DIR"
+    mkdir -p "$EXT_DIR"
+    cp -r "$HERE/extension/." "$EXT_DIR/"
+    install_translations "$EXT_DIR/locale"
 fi
-for po in "$HERE"/po/*.po; do
-    [ -e "$po" ] || continue
-    lang="$(basename "$po" .po)"
-    mkdir -p "$EXT_DIR/locale/$lang/LC_MESSAGES"
-    msgfmt --check -o "$EXT_DIR/locale/$lang/LC_MESSAGES/hearing-aid-presets.mo" "$po"
-done
 
 echo "Scripts -> $BIN_DIR"
 mkdir -p "$BIN_DIR"
 install -m 755 "$HERE/scripts/connect-hearing-aids" "$BIN_DIR/connect-hearing-aids"
 install -m 755 "$HERE/scripts/fix-hearing-aids" "$BIN_DIR/fix-hearing-aids"
 
-echo "User service -> $UNIT_DIR/hearing-aids-connect.service"
-mkdir -p "$UNIT_DIR"
-cp "$HERE/systemd/user/hearing-aids-connect.service" "$UNIT_DIR/"
-systemctl --user daemon-reload
-systemctl --user enable hearing-aids-connect.service
+if [ "$TRAY" = 1 ]; then
+    echo "Tray app -> $TRAY_DIR"
+    mkdir -p "$TRAY_DIR/tray" "$TRAY_DIR/extension/icons"
+    cp "$HERE/tray/hearing-aids-tray.js" "$TRAY_DIR/tray/"
+    cp "$HERE/extension/hearingAids.js" "$TRAY_DIR/extension/"
+    cp "$HERE/extension/icons/hearing-aid-symbolic.svg" "$TRAY_DIR/extension/icons/"
+    install_translations "$TRAY_DIR/locale"
+    cat > "$BIN_DIR/hearing-aids-tray" <<EOF
+#!/bin/sh
+exec gjs -m "$TRAY_DIR/tray/hearing-aids-tray.js" "\$@"
+EOF
+    chmod 755 "$BIN_DIR/hearing-aids-tray"
+else
+    echo "User service -> $UNIT_DIR/hearing-aids-connect.service"
+    mkdir -p "$UNIT_DIR"
+    cp "$HERE/systemd/user/hearing-aids-connect.service" "$UNIT_DIR/"
+    systemctl --user daemon-reload
+    systemctl --user enable hearing-aids-connect.service
+fi
 
 if [ ! -f "$CONF_DIR/devices.conf" ]; then
     mkdir -p "$CONF_DIR"
@@ -54,7 +83,9 @@ fi
 
 # Enable the extension for the next session (GNOME only loads new extensions
 # at login).
-gnome-extensions enable "$UUID"
+if [ "$TRAY" = 0 ]; then
+    gnome-extensions enable "$UUID"
+fi
 
 cat <<EOF
 
@@ -66,6 +97,16 @@ Done. Remaining steps (root):
   4. Optional, lets the script restart bluetoothd by itself as a last resort:
      sed "s/@USER@/$USER/" $HERE/bluetooth/50-hearing-aids-bluetooth.rules \
          | sudo tee /etc/polkit-1/rules.d/50-hearing-aids-bluetooth.rules > /dev/null
+EOF
+if [ "$TRAY" = 1 ]; then
+    cat <<EOF
+Then start $BIN_DIR/hearing-aids-tray with your session. For Sway, in
+~/.config/sway/config:
+  exec $BIN_DIR/hearing-aids-tray
+EOF
+else
+    cat <<EOF
 Then log out and back in: the extension loads at login and the service
 connects the aids.
 EOF
+fi

@@ -1,6 +1,6 @@
 # Hearing Aid Presets
 
-Use LE Audio hearing aids on Linux, and switch their programs from the GNOME top bar.
+Use LE Audio hearing aids on Linux, and switch their programs from the GNOME top bar, or from the tray of other desktops (Sway, XFCE, KDE Plasma...).
 
 ![Top bar menu listing the hearing aid programs](docs/images/menu.webp)
 
@@ -31,6 +31,7 @@ What you get:
 
 - Stereo LC3 streaming from PipeWire to both aids, through the standard BlueZ + PipeWire stack. No third-party daemon.
 - A GNOME Shell extension: an ear icon appears while the aids are connected, with a menu showing the model, the battery level of each ear, a volume slider per ear, and the programs ("Universal", "Noise", "Outdoor"...). One click switches both ears. The menu follows changes made on the aids or from the phone.
+- A tray app with the same controls for desktops other than GNOME, see [Tray app](#tray-app-sway-and-other-desktops).
 - A `connect-hearing-aids` script and a user service that connect the aids at login, check that the LE Audio stream really comes up, and work around the BlueZ quirks that otherwise leave you without sound, or with one silent ear, after a session restart or a reboot.
 
 ## Requirements
@@ -114,6 +115,38 @@ Run `connect-hearing-aids` by hand whenever the aids are connected but silent, t
 
 Hearing aids accept a single central at a time. While they are connected to your phone, the computer cannot connect. Turn off the phone's Bluetooth, or disconnect the aids from it, before connecting here.
 
+## Tray app (Sway and other desktops)
+
+`tray/hearing-aids-tray.js` is a StatusNotifierItem, the kind of icon nm-applet and Blueman use. It works with Sway's built-in bar, and should work with any panel that supports these icons, such as those of XFCE, KDE Plasma, LXQt, MATE and Cinnamon. i3bar only supports the older XEmbed icons, so i3 needs a bridge such as snixembed. A click opens a popup with the battery level and volume of each ear, the programs, and a button that runs `fix-hearing-aids`.
+
+It shares `extension/hearingAids.js`, the code that talks to the aids, with the extension. It needs GJS, GTK 3 and gettext, but not GNOME Shell, and gtk-layer-shell to place the popup next to the bar on Wayland. On Debian and Ubuntu:
+
+```sh
+sudo apt install gjs gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 librsvg2-common gettext pulseaudio-utils pipewire-bin libnotify-bin
+```
+
+On Fedora:
+
+```sh
+sudo dnf install gjs gtk3 gtk-layer-shell librsvg2 gettext pulseaudio-utils pipewire-utils libnotify
+```
+
+Do the [bluetoothd](#1-bluetoothd) step, pair both aids, then:
+
+```sh
+./install.sh --tray
+```
+
+This installs the app and the scripts, without the GNOME extension or the user service. Set the addresses of your aids in `~/.config/hearing-aids/devices.conf`, and start the app. For sway, that means adding to `~/.config/sway/config` for it to start at start-up:
+
+```
+exec ~/.local/bin/hearing-aids-tray
+```
+
+The icon is dimmed while no aid is connected, and carries an orange dot when a connected aid has no LE Audio transport. Click it again to close the popup. `--position bottom-right` suits a bar at the bottom, `--icon-color '#000000'` a light one.
+
+The user service is left out because Sway does not start `graphical-session.target` by default. Use the popup's **Connect** button, or add `exec ~/.local/bin/connect-hearing-aids` to connect at login.
+
 ## How it works
 
 BlueZ exports every GATT characteristic of a connected device on D-Bus. The extension watches `org.bluez` through `ObjectManager`, finds the Hearing Access Service (`0x1854`) and its three characteristics, and talks HAP directly:
@@ -175,10 +208,12 @@ If your aids only support ASHA (Android's pre-LE-Audio protocol) and not LE Audi
 
 ```
 extension/            GNOME Shell extension (metadata.json, extension.js, icons/)
+                      hearingAids.js, the hearing aid side, shared with the tray app
 scripts/              connect-hearing-aids, fix-hearing-aids (notification wrapper),
                       check (CI), capture-iso-busy (upstream report)
 bench/                login-time (login → sound timing from the journal), baseline, journal
 systemd/user/         hearing-aids-connect.service
+tray/                 hearing-aids-tray.js, the tray app for Sway and other desktops
 bluetooth/            main.conf snippet, bluetoothd override, WirePlumber suspend config, polkit rule
 po/                   translations (French so far)
 docs/                 verified hearing aids and Bluetooth controllers, screenshot
@@ -186,6 +221,11 @@ install.sh            installs the user-side pieces
 ```
 
 ## Changelog
+
+### Unreleased
+
+- New tray app for Sway and other desktops with a StatusNotifierItem tray: battery, per-ear volume, programs and repair. `./install.sh --tray` installs it instead of the GNOME extension.
+- The code that talks to the aids moves from `extension.js` to `hearingAids.js`, shared by the extension and the tray app. No change in behaviour.
 
 ### v1.4.1 — Accept the duplex profile (2027-01-01)
 

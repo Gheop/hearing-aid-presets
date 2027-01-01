@@ -42,3 +42,18 @@ msgstr "Réparer le son"
 
 msgid "Cannot start the repair script."
 msgstr "Impossible de lancer le script de réparation."
+
+msgid "Hearing aids not connected"
+msgstr "Aides auditives non connectées"
+
+msgid "Turn off Bluetooth on the phone if the aids are connected to it."
+msgstr "Désactivez le Bluetooth du téléphone si les aides y sont connectées."
+
+msgid "Connect"
+msgstr "Connecter"
+
+msgid "Working… this can take up to two minutes."
+msgstr "En cours… cela peut prendre jusqu'à deux minutes."
+
+msgid "That did not work. Run connect-hearing-aids in a terminal for details."
+msgstr "Échec. Lancez connect-hearing-aids dans un terminal pour les détails."

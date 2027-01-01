@@ -8,8 +8,11 @@ status=0
 echo "== node --check"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-cp extension/extension.js "$tmp/extension.mjs"
-node --check "$tmp/extension.mjs" || status=1
+sources=(extension/extension.js extension/hearingAids.js tray/hearing-aids-tray.js)
+for js in "${sources[@]}"; do
+    cp "$js" "$tmp/source.mjs"
+    node --check "$tmp/source.mjs" || { echo "in $js" >&2; status=1; }
+done
 
 echo "== shellcheck"
 shellcheck -x install.sh scripts/connect-hearing-aids scripts/check scripts/capture-iso-busy scripts/fix-hearing-aids || status=1
@@ -21,11 +24,11 @@ done
 
 echo "== msgid coverage"
 # Every _('...') in the code must have an entry in each .po, and vice versa.
-grep -oE "_\('[^']+'\)" extension/extension.js | sed "s/^_('//; s/')$//" | sort -u > "$tmp/code"
+grep -ohE "_\('[^']+'\)" "${sources[@]}" | sed "s/^_('//; s/')$//" | sort -u > "$tmp/code"
 for po in po/*.po; do
     grep -E '^msgid "' "$po" | sed 's/^msgid "//; s/"$//' | grep -v '^$' | sort -u > "$tmp/po"
     if ! diff -u "$tmp/code" "$tmp/po"; then
-        echo "$po: msgids differ from extension.js" >&2
+        echo "$po: msgids differ from the code" >&2
         status=1
     fi
 done
